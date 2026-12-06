@@ -267,6 +267,9 @@ class Panel(QWidget):
         lay.addWidget(hdr)
         self.list = QWidget(); self.list_l = QVBoxLayout(self.list)
         self.list_l.setContentsMargins(0, 0, 4, 0); self.list_l.setSpacing(4)
+        self.list_l.addStretch()
+        self.rows = []
+        self._busy = False
         sc = QScrollArea(); sc.setWidgetResizable(True); sc.setWidget(self.list)
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setStyleSheet("background: transparent;")
@@ -305,54 +308,84 @@ class Panel(QWidget):
         self.sub.setText({"CPU": f"{CORES} threads  ·  {psutil.cpu_freq().current / 1000:.2f} GHz" if psutil.cpu_freq() else "",
                           "GPU": self.col.gpu_txt, "RAM": self.col.ram_txt}[k])
         self.graph.set(self.history[k], ACCENT[k])
-        while self.list_l.count():
-            it = self.list_l.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        # As linhas são reaproveitadas (não recriadas a cada 1,5 s): recriar apagava o botão
+        # entre o apertar e o soltar do mouse, e o clique em FINALIZAR se perdia.
+        if self._busy:
+            return
         rows = self.col.top[k]
         mx = max((self._metric(e) for e in rows), default=1) or 1
-        for e in rows:
-            self.list_l.addWidget(self._row(e, mx))
-        self.list_l.addStretch()
+        while len(self.rows) < len(rows):
+            r = self._make_row()
+            self.list_l.insertWidget(len(self.rows), r)
+            self.rows.append(r)
+        for i, r in enumerate(self.rows):
+            if i < len(rows):
+                self._fill_row(r, rows[i], mx)
+                r.show()
+            else:
+                r.hide()
 
     def _metric(self, e):
         return {"CPU": e[1], "RAM": e[2] / 2**20, "GPU": e[3]}[self.kind]
 
-    def _row(self, e, mx):
-        name, c, mem, gp, pids = e
+    def _make_row(self):
         f = QFrame(); f.setObjectName("row")
         l = QHBoxLayout(f); l.setContentsMargins(10, 6, 8, 6)
         v = QVBoxLayout(); v.setSpacing(3)
-        nm = QLabel(name.replace(".exe", "") + (f"  ×{len(pids)}" if len(pids) > 1 else "")); nm.setObjectName("name")
-        b = Bar(ACCENT[self.kind])
-        m = self._metric(e)
-        b.set(100 * m / mx if self.kind == "RAM" else m, ACCENT[self.kind])
-        v.addWidget(nm); v.addWidget(b)
-        val = QLabel(f"{mem / 2**20:,.0f} MB".replace(",", ".") if self.kind == "RAM" else f"{m:.1f}%")
-        val.setObjectName("val"); val.setFixedWidth(70); val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        f.nm = QLabel(); f.nm.setObjectName("name")
+        f.bar = Bar(ACCENT[self.kind])
+        v.addWidget(f.nm); v.addWidget(f.bar)
+        f.val = QLabel(); f.val.setObjectName("val"); f.val.setFixedWidth(70)
+        f.val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         k = QPushButton("FINALIZAR"); k.setObjectName("kill"); k.setCursor(Qt.PointingHandCursor)
-        k.clicked.connect(lambda _=False, n=name, p=pids: self.kill(n, p))
-        l.addLayout(v, 1); l.addWidget(val); l.addWidget(k)
+        f.entry = None
+        k.clicked.connect(lambda _=False, f=f: f.entry and self.kill(f.entry[0], list(f.entry[4])))
+        l.addLayout(v, 1); l.addWidget(f.val); l.addWidget(k)
         return f
+
+    def _fill_row(self, f, e, mx):
+        name, c, mem, gp, pids = e
+        f.entry = e
+        f.nm.setText(name.replace(".exe", "") + (f"  ×{len(pids)}" if len(pids) > 1 else ""))
+        m = self._metric(e)
+        f.bar.set(100 * m / mx if self.kind == "RAM" else m, ACCENT[self.kind])
+        f.val.setText(f"{mem / 2**20:,.0f} MB".replace(",", ".") if self.kind == "RAM" else f"{m:.1f}%")
+
+    def _msg(self, icon, text, buttons=QMessageBox.Ok):
+        mb = QMessageBox(icon, "Finalizar tarefa", text, buttons, self)
+        mb.setWindowFlags(mb.windowFlags() | Qt.WindowStaysOnTopHint)
+        mb.setStyleSheet("QMessageBox{background:#0B0E14;} QLabel{color:#E6F1FF;}"
+                         "QPushButton{background:#141925;color:#E6F1FF;border:1px solid #FF3355;"
+                         "border-radius:6px;padding:5px 14px;} QPushButton:hover{background:#FF3355;color:#0B0E14;}")
+        return mb.exec()
 
     def kill(self, name, pids):
         if MY_PID in pids or name.lower() in PROTECTED:
-            QMessageBox.warning(self, "Finalizar tarefa",
-                                f"{name} é um processo essencial do Windows e não pode ser finalizado por aqui.")
+            self._msg(QMessageBox.Warning,
+                      f"{name} é um processo essencial do Windows e não pode ser finalizado por aqui.")
             return
-        r = QMessageBox.question(self, "Finalizar tarefa",
-                                 f"Finalizar {name} ({len(pids)} processo(s))?\nDados não salvos serão perdidos.")
-        if r != QMessageBox.Yes:
-            return
-        fails = 0
-        for pid in pids:
-            try:
-                psutil.Process(pid).kill()
-            except Exception:
-                fails += 1
-        if fails:
-            QMessageBox.warning(self, "Finalizar tarefa",
-                                f"{fails} processo(s) não puderam ser finalizados (pode exigir administrador).")
+        self._busy = True
+        try:
+            r = self._msg(QMessageBox.Question,
+                          f"Finalizar {name} ({len(pids)} processo(s))?\nDados não salvos serão perdidos.",
+                          QMessageBox.Yes | QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+            fails = 0
+            for pid in pids:
+                try:
+                    psutil.Process(pid).kill()
+                except psutil.NoSuchProcess:
+                    pass
+                except Exception:
+                    fails += 1
+            if fails:
+                self._msg(QMessageBox.Warning,
+                          f"{fails} processo(s) de {name} não puderam ser finalizados.\n"
+                          "Para processos de outros usuários/serviços, abra o GamerMonitor como administrador.")
+        finally:
+            self._busy = False
+            self.refresh(force=True)
 
 
 class Graph(QWidget):
